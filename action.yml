@@ -22,6 +22,10 @@ runs:
 
     - name: Run the gate
       shell: bash
+      # The caller's own checkout is on sys.path before PYTHONPATH, so a stale
+      # copy of the package in the workspace would shadow the action's copy.
+      # Running from the action's own directory puts the action's copy first.
+      working-directory: ${{ github.action_path }}
       env:
         GITHUB_TOKEN: ${{ inputs.github-token }}
         PLATO_REPO: ${{ inputs.repo }}
