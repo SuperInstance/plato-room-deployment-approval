@@ -1,0 +1,40 @@
+name: PLATO Deployment Gate
+description: Run the PLATO deployment gate against a pull request and print the report.
+
+inputs:
+  github-token:
+    description: Token used to read the pull request, its reviews and its checks.
+    required: true
+  repo:
+    description: owner/repo to review. Defaults to the repository running the workflow.
+    required: false
+  pr-number:
+    description: Pull request to review. Defaults to the pull request that triggered the workflow.
+    required: false
+
+runs:
+  using: composite
+  steps:
+    - name: Set up Python
+      uses: actions/setup-python@v5
+      with:
+        python-version: "3.12"
+
+    - name: Run the gate
+      shell: bash
+      env:
+        GITHUB_TOKEN: ${{ inputs.github-token }}
+        PLATO_REPO: ${{ inputs.repo }}
+        PLATO_PR: ${{ inputs.pr-number }}
+        PLATO_DEFAULT_REPO: ${{ github.repository }}
+        PLATO_DEFAULT_PR: ${{ github.event.pull_request.number }}
+      run: |
+        set -o pipefail
+        repo="${PLATO_REPO:-$PLATO_DEFAULT_REPO}"
+        pr="${PLATO_PR:-$PLATO_DEFAULT_PR}"
+        if [ -z "$pr" ] || [ "$pr" = "0" ]; then
+          echo "No pull request in this event; nothing to review."
+          exit 0
+        fi
+        PYTHONPATH="${{ github.action_path }}" python -m plato_room_deployment_approval \
+          --repo "$repo" --pr "$pr" --once | tee -a "$GITHUB_STEP_SUMMARY"
