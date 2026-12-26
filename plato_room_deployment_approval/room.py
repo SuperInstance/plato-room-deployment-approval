@@ -438,6 +438,31 @@ class DeploymentApprovalRoom(BaseRoom):
                             operator=">=", threshold=float(self.conservation.max_per_day),
                             cooldown_sec=3600)
 
+    def _build_gate_context(self) -> GateContext:
+        """Assemble the gate context from live PR state.
+
+        This method did not exist. `_actuator_approve` called it, the call raised
+        AttributeError, and the bare `except Exception` below filed that as a policy
+        "blocked" -- so the safety check added by 6d1b788 was unreachable for a THIRD
+        reason, after the bare `from gate import` and after the tuple `.block` access.
+
+        It mirrors the `--once` path in main(), which is the one that works, so the
+        actuator and the one-shot evaluator see the same state.
+        """
+        pr_info = self.gh.fetch_pr_info(self.owner, self.repo, self.pr_number)
+        head_sha = pr_info.get("head_sha", "")
+        ci_status = self.gh.fetch_ci_status(self.owner, self.repo, head_sha)
+        reviews = self.gh.fetch_reviews(self.owner, self.repo, self.pr_number)
+        return GateContext(
+            pr_info=pr_info,
+            ci_status=ci_status,
+            reviews=reviews,
+            deployments_today=self.conservation.count_today(),
+            max_daily_deployments=self.conservation.max_per_day,
+            max_coverage_drop_pct=self.max_coverage_drop_pct,
+            required_reviewers=self.required_reviewers,
+        )
+
     def _on_alarm(self, alarm: AlarmDef, data: dict[str, float], ts: float) -> None:
         """Handle deployment alarms."""
         logger.warning("Deployment alarm %s triggered (data=%s)", alarm.alarm_id, data)
@@ -550,14 +575,44 @@ def _actuator_approve(room: DeploymentApprovalRoom, value: float) -> None:
         return
 
     # Re-verify gates before approving (safety check)
+    #
+    # TWO defects lived here, and both made EVERY approval blocked, and both
+    # were hidden by the bare `except Exception` below turning a programming
+    # error into a policy decision:
+    #
+    # 1. The import was `from gate import ...` -- a BARE top-level import of
+    #    a module that lives at plato_room_deployment_approval/gate.py. It
+    #    only resolves if the package directory itself is on sys.path, which
+    #    it is NOT when the package is installed (pip install -e ".[test]").
+    #    So it raised ModuleNotFoundError, and the deployment was blocked.
+    #    The import is now GONE: run_all_gates and deployment_decision are
+    #    already imported at module scope (see the top of this file), so an
+    #    import failure is now a MODULE-LOAD failure -- loud, at import
+    #    time, where it belongs -- instead of a runtime "blocked" verdict.
+    #
+    # 2. deployment_decision returns a TUPLE (decision, blocking_failures).
+    #    It has no .block and no .reason. The other caller in this file
+    #    unpacks it correctly; this one did not, so `decision.block` raised
+    #    AttributeError, and the deployment was blocked again.
+    #
+    # The commit that introduced the safety check was titled "actuator
+    # approve now re-verifies gates before approving (was bypassing safety
+    # checks)". The re-verification was never reachable. A safety check
+    # that can never run is not a safety check; it is an outage.
     try:
-        from gate import run_all_gates, deployment_decision
         ctx = room._build_gate_context()
         results = run_all_gates(ctx)
-        decision = deployment_decision(results)
-        if decision.block:
-            logger.warning(f"Deployment blocked by gates: {decision.reason}")
-            room.log_audit("blocked", {"reason": f"gate_failure: {decision.reason}"})
+        # deployment_decision returns a TUPLE (decision, blocking_failures) --
+        # it has no .block and no .reason. The other caller in this file
+        # unpacks it correctly; this one did not, so `decision.block` raised
+        # AttributeError, the bare `except Exception` caught it, and the
+        # deployment was BLOCKED. Same shape as the import bug above: a
+        # silent "blocked" where the code meant to be a gate check.
+        decision, blocking = deployment_decision(results)
+        if decision == "BLOCKED":
+            names = [getattr(r, "name", str(r)) for r in blocking]
+            logger.warning(f"Deployment blocked by gates: {names}")
+            room.log_audit("blocked", {"reason": f"gate_failure: {names}"})
             return
     except Exception as e:
         logger.warning(f"Gate re-verification failed: {e}")
